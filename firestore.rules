@@ -1,0 +1,99 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function userDoc() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function isActive() {
+      return isSignedIn() && userDoc().data.status == 'active';
+    }
+
+    function isAdmin() {
+      return isActive() && userDoc().data.role == 'administrator';
+    }
+
+    function isOwnerWorker(workerIdField) {
+      return isActive() && resource.data[workerIdField] == request.auth.uid;
+    }
+
+    // Shared-disciple check: assignedWorkerIds is an array, any assigned
+    // worker (not just one) gets access. On create there's no `resource`
+    // yet, so check request.resource instead.
+    function isAssignedWorker(field) {
+      return isActive() && request.auth.uid in resource.data[field];
+    }
+
+    function isAssignedWorkerOnCreate(field) {
+      return isActive() && request.auth.uid in request.resource.data[field];
+    }
+
+    // ---- Users ----
+    // Anyone signed in can read their own profile (needed at signup, before
+    // status is 'active'). Only admins can list/read others, and only
+    // admins can change role/status. A user can update their own
+    // notificationPrefs but nothing else on their own doc.
+    match /users/{uid} {
+      allow read: if isSignedIn() && (request.auth.uid == uid || isAdmin());
+      allow create: if isSignedIn() && request.auth.uid == uid;
+      allow update: if isAdmin()
+        || (isSignedIn() && request.auth.uid == uid
+            && request.resource.data.diff(resource.data).affectedKeys()
+                 .hasOnly(['notificationPrefs']));
+      allow delete: if false; // deactivate via status, never hard-delete
+    }
+
+    // ---- Disciples ----
+    // Admins: full access. Workers: read/write only disciples they're
+    // assigned to — a disciple can have multiple assigned workers.
+    // Enforced server-side here — the client-side role filter in
+    // discipleService.ts is a UX convenience, not the security boundary.
+    match /disciples/{id} {
+      allow read: if isAdmin() || isAssignedWorker('assignedWorkerIds');
+      allow create: if isAdmin() || (isActive() && isAssignedWorkerOnCreate('assignedWorkerIds'));
+      allow update, delete: if isAdmin() || isAssignedWorker('assignedWorkerIds');
+    }
+
+    // ---- Evangelism records ----
+    // assignedWorkerIds here is a snapshot of the disciple's assigned
+    // workers at the time the record was created (see type comment) —
+    // it does not update retroactively if the disciple is reassigned.
+    match /evangelismRecords/{id} {
+      allow read: if isAdmin() || isAssignedWorker('assignedWorkerIds');
+      allow create: if isActive();
+      allow update: if isAdmin() || isAssignedWorker('assignedWorkerIds');
+      allow delete: if isAdmin();
+    }
+
+    // ---- Follow-ups ----
+    match /followUps/{id} {
+      allow read: if isAdmin() || isOwnerWorker('workerId');
+      allow create: if isActive();
+      allow update: if isAdmin() || isOwnerWorker('workerId');
+      allow delete: if isAdmin();
+    }
+
+    // ---- Attendance sessions ----
+    // Attendance is congregation-wide, so all active users can read/write.
+    // Restrict to admins if per-worker attendance entry isn't desired.
+    match /attendanceSessions/{id} {
+      allow read: if isActive();
+      allow create, update: if isActive();
+      allow delete: if isAdmin();
+    }
+
+    // ---- Audit logs ----
+    // Append-only, admin-read-only. No client should ever update/delete.
+    match /auditLogs/{id} {
+      allow read: if isAdmin();
+      allow create: if isActive();
+      allow update, delete: if false;
+    }
+  }
+}
